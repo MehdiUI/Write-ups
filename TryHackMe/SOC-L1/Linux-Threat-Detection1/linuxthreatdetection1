@@ -1,0 +1,115 @@
+# Linux Threat Detection 1 — Linux Security Monitoring (TryHackMe)
+
+**Catégorie :** Blue Team / SOC / Linux Security Monitoring  
+**Date de complétion :** 09/12/2026  
+**Lien :** https://tryhackme.com/room/linuxthreatdetection1  
+**Parcours :** [SOC Level 1](https://tryhackme.com/path/outline/soclevel1)
+
+---
+
+## 🎯 Objectif de la room
+
+Cette room se concentre sur le **vecteur d'accès initial le plus courant sur Linux** : les services exposés, en particulier **SSH**. L'objectif est de savoir **différencier une connexion légitime d'une attaque** dans les journaux d'authentification (`auth.log`), puis d'étendre cette méthodologie à d'autres services publics (applications web, API) et à l'analyse de l'**arbre de processus** via `auditd` pour remonter à l'origine d'une compromission.
+
+---
+
+## 🧠 Ce que j'ai appris
+
+### SSH : le vecteur d'accès initial dominant sur Linux
+
+SSH est **le standard de facto** pour l'administration à distance des serveurs Linux, avec plus de **40 millions de machines exposées** sur Internet (Shodan, 2025)[reference:0]. Tout comme RDP sur Windows, SSH est **puissant mais souvent mal défendu** : les deux protocoles sont classés dans la technique MITRE **External Remote Services** (T1133)[reference:1].
+
+**Deux chemins de compromission principaux :**
+
+| Chemin | Mécanisme | Risque concret |
+|---|---|---|
+| **Clé SSH volée** | Clé privée stockée dans un dépôt Git, un serveur d'automatisation (Ansible), ou volée via un malware sur le poste d'un admin | Accès légitime en apparence, difficile à bloquer par mot de passe |
+| **Mot de passe faible / brute-force** | Mot de passe par défaut, mot de passe de test oublié, ou attaque automatisée par botnet | Des millions de tentatives par jour sur les serveurs exposés |
+
+**Signal d'alerte dans `auth.log`** : une séquence de `Failed password` suivie d'un `Accepted password` depuis une **IP externe inattendue** est la signature classique d'un **brute-force réussi**[reference:2].
+
+### Investigation de `auth.log` : de la connexion légitime à l'attaque
+
+La room distingue deux phases d'analyse dans le même fichier :
+
+**Phase 1 — Établir la baseline légitime**  
+La première connexion SSH de l'utilisateur `ubuntu` date du **2024-10-22**, et l'authentification s'est faite par **clé publique** (`publickey`), pas par mot de passe. Le champ qui suit `Accepted` dans la ligne de log permet de distinguer `password` de `publickey`[reference:3].
+
+**Phase 2 — Détecter l'attaque**  
+Le brute-force a commencé le **2025-08-21** avec des `Failed password` répétés. L'extraction des noms d'utilisateur ciblés révèle **quatre comptes** : `root`, `roy`, `sol`, `user` — un pattern typique de botnet qui essaie une liste de noms communs[reference:4].
+
+**Aboutissement** : une seule tentative a réussi — `Accepted password for root` depuis l'IP **`91.224.92.79`**. Le passage de l'échec massif à une réussite unique est le **signal critique** : le botnet a trouvé un mot de passe valide pour `root`[reference:5].
+
+### Services exposés : quand l'application web mène à la compromission OS
+
+Au-delà de SSH, **toute application exposée** (web, API, base de données) peut devenir un point d'entrée. La room illustre cela avec une application Python (`TryPingMe`) dont un endpoint de ping est vulnérable à une **injection de commandes**.
+
+**Mécanisme** : l'application passe l'entrée utilisateur directement à un appel système sans la nettoyer. Un attaquant envoie `;whoami` ou `;ls` dans le paramètre `host`, et la commande s'exécute avec les privilèges du processus web[reference:6].
+
+**Traces dans les logs web (`nginx/access.log`)** :
+- Paramètres de requête anormaux (commandes shell au lieu d'adresses IP).
+- Patterns `500` → `200` autour de l'injection (l'application échoue puis réussit quand la commande est correcte).
+- User-Agent suspects ou absents.
+
+**Artefact identifié** : le fichier ouvert par l'attaquant est **`/opt/trypingme/main.py`** — le code source de l'application, qui contient le flag `THM{...}`. L'attaquant a donc **lu le code** de l'application compromise[reference:7].
+
+### Analyse de l'arbre de processus avec `auditd`
+
+C'est **la compétence centrale de la room** : remonter d'une commande exécutée à son **processus parent**, puis au **service d'origine**. `auditd` journalise les appels système (`execve`) avec les champs `pid`, `ppid`, `auid`, `comm`, et permet cette reconstruction.
+
+**Démarche générale** :
+1. Identifier la commande suspecte exécutée (ex. `whoami`, `ls`, `curl`).
+2. Chercher son exécution dans `audit.log` (`ausearch -i -x whoami` ou `-c whoami`).
+3. Lire le champ **`ppid`** pour trouver le processus parent.
+4. Répéter l'opération (`ausearch -i --pid <parentPID>`) jusqu'à atteindre le **service d'origine** (le processus web)[reference:8].
+
+**Résultat dans la room** : le **PPID** de la commande exécutée permet de la relier au processus de l'application `TryPingMe`, confirmant que **l'application web est bien le point d'entrée** de la compromission.
+
+### Attaques avancées et supply-chain
+
+La room mentionne également des vecteurs plus discrets :
+- **Packages malveillants** dans des dépôts publics (npm, PyPI).
+- **Actions GitHub compromises** dans les pipelines CI/CD.
+- **Admins copiant-collant des scripts non vérifiés** depuis des forums.
+
+**Leçon défensive** : sur Linux, la compromission ne vient pas toujours d'un service exposé — elle peut venir de **la chaîne d'approvisionnement** ou d'une **erreur humaine**, et les logs système seuls ne suffisent pas toujours à la détecter[reference:9].
+
+---
+
+## 🛠️ Ce que j'ai manipulé
+
+L'ensemble des exercices a été réalisé dans le **terminal de la VM** fournie par la room, avec les fichiers situés dans `/var/log/` et les enregistrements `auditd`.
+
+- **`/var/log/auth.log`** :
+  - `grep "sshd.*Accepted.*ubuntu"` → première connexion : **2024-10-22**, méthode **`publickey`**.
+  - `grep "Failed password"` → début du brute-force : **2025-08-21**.
+  - Extraction des utilisateurs ciblés : **`root`, `roy`, `sol`, `user`**.
+  - `grep "Accepted password for root"` → IP ayant réussi : **`91.224.92.79`**.
+- **`/var/log/nginx/access.log`** :
+  - Filtrage des requêtes vers l'application `TryPingMe`.
+  - Identification du paramètre injecté (`;whoami` ou similaire).
+  - Chemin du fichier lu par l'attaquant : **`/opt/trypingme/main.py`**.
+  - Flag extrait du fichier : **`THM{...}`**.
+- **`auditd` / `ausearch`** :
+  - `ausearch -i -c whoami` (ou `-x whoami`) → identification de l'exécution de la commande.
+  - Lecture du champ **`ppid`** pour remonter l'arbre de processus.
+  - Corrélation jusqu'au **PID du service `TryPingMe`**, confirmant l'origine de l'injection.
+- **Investigation multi-sources** : croisement entre `auth.log` (SSH), `access.log` (web) et `audit.log` (processus) pour reconstituer la chaîne complète.
+
+---
+
+## 📌 Ce que ça m'apporte pour un SOC
+
+- **Réflexe « légitime vs malveillant » sur SSH** : je sais lire `auth.log` pour distinguer une connexion normale (`publickey` depuis une IP attendue) d'une attaque (`Failed password` en rafale puis `Accepted` depuis une IP externe). C'est le triage de base sur tout serveur Linux exposé.
+- **Extraction des indicateurs d'attaque** : je peux identifier **quand** le brute-force a commencé, **quels comptes** ont été ciblés, et **quelle IP** a réussi — les trois informations nécessaires pour qualifier l'incident et alimenter un blocage.
+- **Détection d'injection de commandes via les logs web** : je sais repérer un paramètre anormal (`;whoami`, `|id`) dans `access.log` et le corréler avec une exécution dans `audit.log`.
+- **Analyse d'arbre de processus avec `auditd`** : je maîtrise la remontée `pid → ppid` pour prouver **quel service** est à l'origine d'une commande malveillante — une compétence directement transférable à l'investigation de serveurs web compromis.
+- **Vision multi-vecteurs** : je comprends que l'accès initial sur Linux peut venir de **SSH**, d'**applications web**, de **packages compromis**, ou d'**erreurs humaines**, et que chaque vecteur laisse des traces dans un log différent.
+- **Valeur pour un employeur** : cette room démontre que je sais **investiguer un serveur Linux compromis** de bout en bout — de la première alerte SSH à la preuve de l'injection web via `auditd` — avec les outils natifs du SOC (grep, ausearch). C'est exactement la compétence attendue pour un analyste qui traitera des alertes sur des serveurs Linux, des instances cloud ou des conteneurs.
+
+---
+
+## ✅ Statut
+
+- [x] Room terminée
+- [x] Write-up publié
